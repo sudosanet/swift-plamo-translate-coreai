@@ -2,7 +2,8 @@
 
 使い方: python export.py [--plamo <HF のモデルのフォルダ>] [--bits 4|8|16] [--out ../../models]
 --plamo を省くと Hugging Face から pfnet/plamo-3-translate-0.8b を落とす。
-<out> に .aimodel・tokenizer.jsonl・README.md (モデルカード)・LICENSE (PLaMo Community License) を書く。
+<out> に .aimodel・tokenizer.jsonl・README.md (モデルカード)・LICENSE (PLaMo Community License) と、
+PlamoTranslator.download が読む manifest.json (Releases に 1 つずつ置くファイルの名前・場所・サイズ・SHA-256) を書く。
 
 モデルは 8 層ずつの区間に分ける (1 つの区間が大きすぎると Neural Engine に載らない)。
 区間ごとに prefill_<n> (64 トークン) と decode_<n> (1 トークン) の関数を持つ。
@@ -10,7 +11,7 @@
 重みは既定で int4 (入力を 4 つに分け、それぞれ行ごとに fp16 のスケール) にする。--bits 8 なら int8 (行ごとのスケール)。
 埋め込みと出力層も同じ。--bits 16 なら量子化しない (fp16)。
 """
-import argparse, shutil, time
+import argparse, hashlib, json, shutil, time
 from pathlib import Path
 import torch, torch.nn as nn, torch.nn.functional as F
 import coreai_torch._compression.custom_layers  # noqa: F401  torch.ops.coreai.* を登録する
@@ -183,6 +184,7 @@ Swift package. Not affiliated with or endorsed by Preferred Networks.
 | {name}.aimodel | {weights} weights, 16 layers in 2 chunks (prefill 64 tokens, decode 1 token), 1024-token context |
 | tokenizer.jsonl | the original tokenizer vocabulary |
 | LICENSE, LICENSE.en | PLaMo Community License (Japanese, English) |
+| manifest.json | file list for `PlamoTranslator.download` |
 
 This model is distributed under the PLaMo Community License. Using it, including commercially, and passing it on are
 subject to that license: commercial use needs prior registration with Preferred Networks
@@ -190,6 +192,16 @@ subject to that license: commercial use needs prior registration with Preferred 
 passing the model on must give the license to the recipient, show "Built with PLaMo", and keep "PLaMo" in the name of
 any model made from it.
 """
+
+
+def write_manifest(out):
+    """Releases の asset は平らなので、asset の名前とフォルダの中の場所を対応させる。"""
+    files = []
+    for f in sorted(p for p in Path(out).rglob("*") if p.is_file() and p.name != "manifest.json" and not p.name.startswith(".")):
+        files.append({"asset": f.name, "path": f.relative_to(out).as_posix(), "size": f.stat().st_size,
+                      "sha256": hashlib.sha256(f.read_bytes()).hexdigest()})
+    assert len({f["asset"] for f in files}) == len(files), "asset の名前が重なっている"
+    (Path(out) / "manifest.json").write_text(json.dumps({"files": files}, indent=1) + "\n")
 
 
 def main():
@@ -239,6 +251,7 @@ def main():
     shutil.copy(REPO / "LICENSE.en", out)
     weights = {4: "int4", 8: "int8", 16: "fp16"}[a.bits]
     (out / "README.md").write_text(MODEL_CARD.format(name=name, weights=weights))
+    write_manifest(out)
     print("saved", out)
 
 

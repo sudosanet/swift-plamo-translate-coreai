@@ -1,20 +1,67 @@
 import CoreAI
 import Foundation
 
-/// Core AI に変換した PLaMo 3 Translate で 1 文ずつ訳す。Neural Engine を優先して動かす。
+/// Translates with PLaMo 3 Translate converted to Core AI, preferring the Neural Engine.
 ///
-/// モデルは層を区間に分けてあり (Neural Engine に載る大きさにするため)、区間 n ごとに関数を持つ。
-/// - `prefill_<n>` (64 トークン)・`decode_<n>` (1 トークン)
-/// - 入力: 最初の区間は `input_ids` [1,T] int32、それ以外は `hidden` [1,T,hid] f16、
-///   `cos_full`・`sin_full`・`cos_local`・`sin_local` [1,1,T,128] f16、`onehot` [1,1,ctx,T] f16、
-///   `keep` [1,1,ctx,1] f16、`mask` [1,1,T,ctx+T] f16、最後の区間だけ `lastsel` [1,1,T] f16
-/// - 出力: 最後の区間は `logits` [1,vocab] f16、それ以外は `hidden`
-/// - 状態: `k`・`v` [区間の層の数,1,1,ctx,128] f16 (回転済みのキーと値)
+/// Requests run one at a time (the model keeps one KV cache). When a prompt starts with the tokens already in the
+/// cache, such as the next line of a ``Session``, only the new part is read.
+///
+/// The model is split into chunks of layers; chunk n has two functions:
+/// - `prefill_<n>` (64 tokens) and `decode_<n>` (1 token)
+/// - inputs: `input_ids` [1,T] int32 for the first chunk, otherwise `hidden` [1,T,hid] f16;
+///   `cos_full`, `sin_full`, `cos_local`, `sin_local` [1,1,T,128] f16; `onehot` [1,1,ctx,T] f16;
+///   `keep` [1,1,ctx,1] f16; `mask` [1,1,T,ctx+T] f16; last chunk only `lastsel` [1,1,T] f16
+/// - output: `logits` [1,vocab] f16 for the last chunk, otherwise `hidden`
+/// - states: `k`, `v` [layers in the chunk,1,1,ctx,128] f16 (keys already rotated)
 public actor PlamoTranslator {
-    public struct Line: Sendable {
+    /// A previous source line and its translation.
+    public struct Line: Sendable, Hashable {
         public var source: String
         public var translation: String
         public init(source: String, translation: String) { (self.source, self.translation) = (source, translation) }
+    }
+
+    /// A glossary entry: how to translate a term.
+    public struct Term: Sendable, Hashable {
+        public var source: String
+        public var target: String
+        public init(_ source: String, _ target: String) { (self.source, self.target) = (source, target) }
+    }
+
+    /// Style of Japanese translations.
+    public enum Form: String, Sendable { case plain, polite }
+
+    public struct Options: Sendable {
+        /// Language of the source text; `nil` lets the model tell.
+        public var source: String?
+        /// Notes for reading the text, such as the speaker or the situation.
+        public var context: String?
+        public var glossary: [Term]
+        /// Only when translating into Japanese (`to: "ja"`).
+        public var form: Form?
+        /// Previous lines, oldest first. The oldest are dropped when the prompt does not fit.
+        public var history: [Line]
+        /// Upper limit of generated tokens; `nil` allows the rest of the context.
+        public var maxTokens: Int?
+
+        public init(source: String? = nil, context: String? = nil, glossary: [Term] = [], form: Form? = nil,
+                    history: [Line] = [], maxTokens: Int? = nil) {
+            (self.source, self.context, self.glossary, self.form, self.history, self.maxTokens) =
+                (source, context, glossary, form, history, maxTokens)
+        }
+    }
+
+    public enum FinishReason: Sendable { case stop, length, repetition }
+
+    public struct Translation: Sendable {
+        public var text: String
+        public var finishReason: FinishReason
+    }
+
+    /// The translation so far; `finishReason` is set on the last one.
+    public struct Partial: Sendable {
+        public var text: String
+        public var finishReason: FinishReason?
     }
 
     struct Chunk {
@@ -23,7 +70,7 @@ public actor PlamoTranslator {
         let cacheShape: [Int]
     }
 
-    /// 区間ごとの KV キャッシュ
+    /// KV cache of one chunk
     final class Cache {
         var k: NDArray, v: NDArray
         init(shape: [Int]) {
@@ -33,12 +80,19 @@ public actor PlamoTranslator {
     }
 
     static let prefillLength = 64
-    static let negative: Float16 = -30000   // fp16 で -inf の代わり
+    static let negative: Float16 = -30000   // stands in for -inf in fp16
     let chunks: [Chunk]
     let tokenizer: PlamoTokenizer
     let contextLength: Int
     let stops: Set<Int32>
     let rope: Rope
+    let caches: [Cache]
+    /// Tokens whose keys and values are in `caches`, from position 0.
+    var cachedIDs: [Int32] = []
+    /// Tokens read by prefill so far (for tests).
+    var prefilledTokens = 0
+    private var busy = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
 
     /// - Parameter modelDirectory: the unzipped model release (one `.aimodel` and `tokenizer.jsonl`).
     public init(modelDirectory: URL) async throws {
@@ -59,59 +113,159 @@ public actor PlamoTranslator {
         }
         guard let shape = chunks.first?.cacheShape else { throw PlamoError.invalidModel("no prefill_0 / decode_0 functions") }
         self.chunks = chunks
+        caches = chunks.map { Cache(shape: $0.cacheShape) }
         contextLength = shape[3]
         rope = Rope(length: shape[3], dim: shape[4])
         stops = Set(["<|plamo:tag|>", "<|plamo:bos|>"].compactMap(tokenizer.id(of:)) + [PlamoTokenizer.bos])
     }
 
-    /// PFML3 のプロンプト。`history` は直前の原文と訳文、`context` は話し手などの参考情報。
-    static func prompt(_ text: String, from source: String, to target: String, context: String?, history: [Line]) -> String {
+    // MARK: - Translation
+
+    public func translate(_ text: String, to target: String, options: Options = .init()) async throws -> Translation {
+        try await generate(text, to: target, options: options) { _ in }.translation
+    }
+
+    /// Streams the translation as it is generated. Stop it by leaving the loop or cancelling the task.
+    public nonisolated func stream(_ text: String, to target: String, options: Options = .init())
+        -> AsyncThrowingStream<Partial, any Error> {
+        Self.stream { emit in _ = try await self.generate(text, to: target, options: options, emit: emit) }
+    }
+
+    /// A conversation that passes its previous lines to the next translation.
+    public nonisolated func session(to target: String, options: Options = .init()) -> Session {
+        Session(translator: self, target: target, options: options)
+    }
+
+    static func stream(_ body: @escaping @Sendable (@escaping @Sendable (Partial) -> Void) async throws -> Void)
+        -> AsyncThrowingStream<Partial, any Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    try await body { continuation.yield($0) }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    /// PFML3 prompt, in the order of the model card: context, history, glossary, input, output.
+    static func prompt(_ text: String, to target: String, options o: Options) -> String {
         var p = "<|plamo:tag|>dataset<|plamo:msg|>translation"
-        if let context, !context.isEmpty { p += "<|plamo:tag|>context<|plamo:msg|>\(context)" }
-        func input(_ s: String) -> String { "<|plamo:tag|>input<|plamo:key|>lang<|plamo:val|>\(source)<|plamo:msg|>\(s)" }
-        let output = "<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>\(target)<|plamo:msg|>"
-        for h in history { p += input(h.source) + output + h.translation }
-        return p + input(text) + output
+        if let c = o.context, !c.isEmpty { p += "<|plamo:tag|>context<|plamo:msg|>\(c)" }
+        let lang = o.source.map { "<|plamo:key|>lang<|plamo:val|>\($0)" } ?? ""
+        func input(_ s: String) -> String { "<|plamo:tag|>input\(lang)<|plamo:msg|>\(s)" }
+        let output = "<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>\(target)"
+        for h in o.history { p += input(h.source) + output + "<|plamo:msg|>" + h.translation }
+        if !o.glossary.isEmpty {
+            p += "<|plamo:tag|>glossary" + o.glossary.map { "<|plamo:index|>\($0.source)<|plamo:item|>\($0.target)" }.joined()
+        }
+        return p + input(text) + output + (o.form.map { "<|plamo:key|>form<|plamo:val|>\($0.rawValue)" } ?? "") + "<|plamo:msg|>"
     }
 
-    public func translate(_ text: String, from source: String = "ja", to target: String,
-                          context: String? = nil, history: [Line] = [], maxTokens: Int = 160) async throws -> String {
-        var ids = tokenizer.encode(Self.prompt(text, from: source, to: target, context: context, history: history))
-        // 長すぎるときは古い履歴から捨てる
-        var history = history
-        while ids.count + maxTokens > contextLength, !history.isEmpty {
-            history.removeFirst()
-            ids = tokenizer.encode(Self.prompt(text, from: source, to: target, context: context, history: history))
+    static func validate(_ target: String, _ o: Options) throws {
+        for code in [target] + (o.source.map { [$0] } ?? []) where supportedLanguages[code] == nil {
+            throw PlamoError.unsupportedLanguage(code)
         }
-        guard ids.count + maxTokens <= contextLength else { throw PlamoError.tooLong(tokens: ids.count + maxTokens, limit: contextLength) }
+        if o.form != nil, target != "ja" { throw PlamoError.invalidOption("form is only for translations into Japanese") }
+        if let m = o.maxTokens, m < 1 { throw PlamoError.invalidOption("maxTokens must be at least 1") }
+    }
 
-        let caches = chunks.map { Cache(shape: $0.cacheShape) }
+    /// Translates `text`; returns the result and the history that fit in the context.
+    func generate(_ text: String, to target: String, options: Options,
+                  emit: @Sendable (Partial) -> Void) async throws -> (translation: Translation, history: [Line]) {
+        try Self.validate(target, options)
+        await acquire()
+        defer { release() }
+        try Task.checkCancellation()
+
+        // Drop the oldest half of the history until the prompt and the expected output fit
+        var o = options
+        let expected = o.maxTokens ?? min(2 * tokenizer.encode(text).count + 32, contextLength / 2)
+        var ids = tokenizer.encode(Self.prompt(text, to: target, options: o))
+        while ids.count + expected > contextLength, !o.history.isEmpty {
+            o.history.removeFirst(max(1, o.history.count / 2))
+            ids = tokenizer.encode(Self.prompt(text, to: target, options: o))
+        }
+        let limit = min(o.maxTokens ?? .max, contextLength - ids.count)
+        guard limit > 0 else { throw PlamoError.tooLong(tokens: ids.count, limit: contextLength) }
+
+        // Reuse the cache up to the common prefix; the last prompt token is read again for its logits
+        var start = min(Self.commonPrefix(cachedIDs, ids), ids.count - 1)
+        cachedIDs.removeSubrange(start...)
         var logits: NDArray?
-        for start in stride(from: 0, to: ids.count, by: Self.prefillLength) {
+        while start < ids.count {
+            try Task.checkCancellation()
             let part = Array(ids[start..<min(start + Self.prefillLength, ids.count)])
-            logits = try await step(prefill: true, ids: part, start: start, caches: caches)
+            logits = try await step(prefill: true, ids: part, start: start)
+            cachedIDs += part
+            prefilledTokens += part.count
+            start += part.count
         }
-        var out: [Int32] = [], pos = ids.count
-        while out.count < maxTokens, let l = logits {
+
+        var out: [Int32] = [], reason = FinishReason.length
+        while out.count < limit, let l = logits {
             let next = Self.argmax(l)
-            if stops.contains(next) { break }
+            if stops.contains(next) { reason = .stop; break }
             out.append(next)
-            logits = try await step(prefill: false, ids: [next], start: pos, caches: caches)
-            pos += 1
+            if Self.repeats(out) { reason = .repetition; break }
+            if let partial = Self.complete(tokenizer.decode(out)) { emit(Partial(text: partial, finishReason: nil)) }
+            guard out.count < limit else { break }
+            try Task.checkCancellation()
+            logits = try await step(prefill: false, ids: [next], start: cachedIDs.count)
+            cachedIDs.append(next)
         }
-        return tokenizer.decode(out).trimmingCharacters(in: .whitespacesAndNewlines)
+        let translation = Translation(text: tokenizer.decode(out).trimmingCharacters(in: .whitespacesAndNewlines),
+                                      finishReason: reason)
+        emit(Partial(text: translation.text, finishReason: reason))
+        return (translation, o.history)
     }
 
-    /// 位置 `start` から `ids` を読み、最後のトークンの logits を返す。prefill では 64 個まで埋めて読む。
-    private func step(prefill: Bool, ids: [Int32], start: Int, caches: [Cache]) async throws -> NDArray? {
+    /// The text without surrounding white space, or `nil` if it ends inside a UTF-8 sequence.
+    static func complete(_ s: String) -> String? {
+        s.hasSuffix("\u{FFFD}") ? nil : s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func commonPrefix(_ a: [Int32], _ b: [Int32]) -> Int {
+        zip(a, b).prefix { $0 == $1 }.count
+    }
+
+    /// True when the output ends in a loop: one token 32 times, or a block of 2–16 tokens repeated at least 4 times
+    /// over at least 24 tokens.
+    static func repeats(_ t: [Int32]) -> Bool {
+        let n = t.count
+        for p in 1...16 where n >= 2 * p {
+            if p > 1, Set(t[(n - p)...]).count == 1 { continue }   // one token over and over: only the p == 1 rule
+            var periodic = p   // length of the suffix with period p
+            while periodic < n, t[n - 1 - periodic] == t[n - 1 - periodic + p] { periodic += 1 }
+            if periodic >= (p == 1 ? 32 : max(4 * p, 24)) { return true }
+        }
+        return false
+    }
+
+    /// Forgets the cached prompt (for tests).
+    func clearCache() { cachedIDs = [] }
+
+    private func acquire() async {
+        if busy { await withCheckedContinuation { waiters.append($0) } } else { busy = true }
+    }
+
+    private func release() {
+        if waiters.isEmpty { busy = false } else { waiters.removeFirst().resume() }   // hand over without clearing busy
+    }
+
+    /// Reads `ids` from position `start` and returns the logits of the last one. Prefill pads to 64 tokens.
+    private func step(prefill: Bool, ids: [Int32], start: Int) async throws -> NDArray? {
         let t = prefill ? Self.prefillLength : 1, n = ids.count, ctx = contextLength
         let pos = (0..<t).map { min(start + $0, ctx - 1) }
         var onehot = [Float16](repeating: 0, count: ctx * t), keep = [Float16](repeating: 1, count: ctx)
-        for j in 0..<n { onehot[pos[j] * t + j] = 1; keep[pos[j]] = 0 }   // パディングはキャッシュに書かない
+        for j in 0..<n { onehot[pos[j] * t + j] = 1; keep[pos[j]] = 0 }   // padding is not written to the cache
         var mask = [Float16](repeating: Self.negative, count: t * (ctx + t))
         for q in 0..<t {
-            for key in 0..<start { mask[q * (ctx + t) + key] = 0 }        // キャッシュは start より前だけ
-            for key in 0...q { mask[q * (ctx + t) + ctx + key] = 0 }      // 今回の分は因果
+            for key in 0..<start { mask[q * (ctx + t) + key] = 0 }        // cache: only before start
+            for key in 0...q { mask[q * (ctx + t) + ctx + key] = 0 }      // this call: causal
         }
         var lastsel = [Float16](repeating: 0, count: t)
         lastsel[n - 1] = 1

@@ -1,81 +1,121 @@
-# 変換
+# Converter
 
-PLaMo 3 Translate 0.8B を、Swift パッケージが使う Core AI のモデルに変換します。macOS 27 と Xcode 27、Python 3.12 が要ります。
+[日本語](README.ja.md)
+
+Converts PLaMo 3 Translate 0.8B to the Core AI model used by the Swift package. Needs macOS 27 with Xcode 27 and
+Python 3.12.
 
 ```sh
 python3.12 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
 hf download pfnet/plamo-3-translate-0.8b --local-dir plamo08
-python export.py --plamo plamo08                       # int4 (既定)。../../models に書く
+python export.py --plamo plamo08                       # int4 (default), written to ../../models
 python export.py --plamo plamo08 --bits 8 --out int8    # int8
 python export.py --plamo plamo08 --bits 16 --out fp16   # fp16
-python fixtures.py plamo08                             # トークナイザーのテストの golden.json
+python fixtures.py plamo08                             # golden.json for the tokenizer tests
 USE_OS_COREAI=1 python translate.py plamo08 ../../models/PLaMo-3-Translate-0.8B-CoreAI-int4.aimodel --to en "ちょっと待つっす！"
 ```
 
-`export.py` は、出力先のフォルダに `.aimodel`・`tokenizer.jsonl`・モデルカード (`README.md`)・PLaMo Community License (`LICENSE`・`LICENSE.en`) を書きます。これを zip にして Releases に置きます。
+`export.py` writes the `.aimodel`, `tokenizer.jsonl`, a model card (`README.md`) and the PLaMo Community License
+(`LICENSE`, `LICENSE.en`) into the output folder; the release zip is that folder.
 
-`translate.py` に `USE_OS_COREAI=1` を付けないと、OS の Core AI ではなく開発用のインタープリターで動くので、とても遅くなります。既定では Neural Engine を優先します。`--compute gpu` で GPU を優先します。
+Without `USE_OS_COREAI=1`, `translate.py` runs on a development interpreter instead of the OS Core AI and is very slow.
+It prefers the Neural Engine; `--compute gpu` prefers the GPU.
 
-## Neural Engine で動かすための形 (`export.py`)
+## Shape for the Neural Engine (`export.py`)
 
-Core AI に変換できて、Neural Engine に載るように、モデルを固定長で書き直しています。重みの読み込みと RoPE の表は `static_plamo.py` を使います。
+The model is rewritten with fixed shapes so that it converts to Core AI and stays on the Neural Engine. Weight loading
+and the RoPE tables are in `static_plamo.py`.
 
-- 文脈の長さは 1024 トークンまでです。スライディング窓 (2048) より短いので、窓の処理は省いています。
-- 16 層を 8 層ずつの区間に分けます。今の形なら 16 層を 1 つの関数にしても Neural Engine で動きますが、int4 で 1 文 170 ms から 200 ms に遅くなりました。
-- 区間 n ごとに関数が 2 つあります。`prefill_<n>` は 64 トークンずつ読み込み、`decode_<n>` は 1 トークンずつ読み込みます。前の区間の出力 `hidden` を、次の区間に渡します。
-  - 入力: 最初の区間は `input_ids` [1, T] int32、それ以外は `hidden` [1, T, 1536] fp16
-  - `cos_full`・`sin_full`・`cos_local`・`sin_local` [1, 1, T, 128] fp16: 各トークンの位置の RoPE
-  - `onehot` [1, 1, 1024, T] fp16: トークン t をキャッシュの位置 p に書くなら [p, t] が 1
-  - `keep` [1, 1, 1024, 1] fp16: 今回書かない位置が 1
-  - `mask` [1, 1, T, 1024 + T] fp16: 加算マスク。前半はキャッシュの位置、後半は今回のトークン
-  - 最後の区間だけ `lastsel` [1, 1, T] fp16: logits を返すトークンが 1
-  - 出力: 最後の区間は `logits` [1, 107520] fp16、それ以外は `hidden`
-  - 状態: `k`・`v` [8, 1, 1, 1024, 128] fp16。キーは回転 (RoPE) を済ませた形で入れます。
-- Neural Engine で正しく動かすために、次のようにしています。どれも macOS 27.2 と M5 で確かめました。
-  - RoPE の表から行を取り出す処理と `keep` は、モデルの中で作らずに入力で受け取ります。モデルの中で作ると GPU に回されます。
-  - アテンションは、16 ヘッドの問い合わせを 1 本の軸に並べて ([1, 1, 16T, 128])、1 本のキーと値に掛けます。「行列積 → softmax → 行列積」がそのまま並ぶと、MPSGraph がそれを注意 (SDPA) とみなしてまとめ、Neural Engine 向けの取り込みに失敗して (`Failed to import MPS module`)、関数ごと GPU に回されます。16 ヘッドそれぞれのキーと値を使う形や、ヘッドごとに分けた形がこれに当たります。softmax を exp や relu に変えると失敗しないので、この並びがまとめられる条件だと分かります。1 本を 16 ヘッドに広げた形 (キーと値の前に `broadcast_to` が入る) と、並べ替えた形 (問い合わせの前にヘッドを混ぜる `reshape` が入る) は、まとめられずに Neural Engine に載ります。ヘッドが 1 つでも、問い合わせが 64〜1024 行でも、間に何も入らなければまとめられて GPU に回りました。並べ替えた形のほうが、1 区間の 1 トークンで 6% 速いです (訳 1 文では 3% ほどで、測定のばらつきと同じくらい)。
-  - アテンションは、過去の位置を書き込む前のキャッシュから、今回の位置を今回のキーから読みます。書き込んだあとのキャッシュを読むと、Neural Engine では書き込む前の値が見えて、訳が崩れます。
-  - RMSNorm は fp16 のまま計算します。2 乗であふれないように、先に最大値で割ります。
-  - int4 の出力層 (107520 × 1536) は、行を 4 つに分けて別々に量子化します。1 つのままだと GPU に回されて、毎回 fp16 に戻してから掛けていました。分けると Neural Engine に載り、1 区間の 1 トークンが 8.7 ms から 7.8 ms になります。int8 は分けると Neural Engine のコンパイルが失敗する (`Codegen Error: Failed to HandleANELayer`) ので、分けません。
+- The context is 1024 tokens. That is shorter than the sliding window (2048), so the window is left out.
+- The 16 layers are split into chunks of 8. With the current shapes all 16 layers in one function also run on the
+  Neural Engine, but int4 slows from 170 ms to 200 ms per sentence.
+- Chunk n has two functions: `prefill_<n>` reads 64 tokens at a time, `decode_<n>` one token. The `hidden` output of
+  one chunk is the input of the next.
+  - Input: `input_ids` [1, T] int32 for the first chunk, otherwise `hidden` [1, T, 1536] fp16
+  - `cos_full`, `sin_full`, `cos_local`, `sin_local` [1, 1, T, 128] fp16: RoPE for each token's position
+  - `onehot` [1, 1, 1024, T] fp16: [p, t] is 1 if token t is written to cache position p
+  - `keep` [1, 1, 1024, 1] fp16: 1 for positions not written this call
+  - `mask` [1, 1, T, 1024 + T] fp16: additive mask; first the cache positions, then this call's tokens
+  - Last chunk only: `lastsel` [1, 1, T] fp16, 1 for the token whose logits are returned
+  - Output: `logits` [1, 107520] fp16 for the last chunk, otherwise `hidden`
+  - State: `k`, `v` [8, 1, 1, 1024, 128] fp16; keys are stored already rotated (RoPE)
+- To run correctly on the Neural Engine (all checked on macOS 27.2 and an M5):
+  - Row lookup in the RoPE tables and `keep` are inputs, not computed in the model; computed in the model they go to
+    the GPU.
+  - Attention lays the 16 query heads along one axis ([1, 1, 16T, 128]) against the single key and value head. When
+    "matmul → softmax → matmul" appears directly, MPSGraph fuses it as attention (SDPA), fails to import it for the
+    Neural Engine (`Failed to import MPS module`) and moves the whole function to the GPU. Using 16 key/value heads,
+    or splitting attention per head, both hit this. Replacing softmax with exp or relu avoids the failure, so this
+    sequence is what triggers the fusion. Broadcasting the single head to 16 (a `broadcast_to` before key and value)
+    or the folded form (a head-mixing `reshape` before the query) is not fused and stays on the Neural Engine. Even
+    with one head and 64 to 1024 query rows, nothing in between meant fusion and the GPU. The folded form is 6 %
+    faster per chunk per token (about 3 % per sentence, within measurement noise).
+  - Attention reads past positions from the cache before this call's write, and this call's positions from this
+    call's keys. Reading the cache after the write sees the old values on the Neural Engine and breaks the output.
+  - RMSNorm runs in fp16; each row is divided by its largest magnitude first so that squaring does not overflow.
+  - The int4 output layer (107520 × 1536) is split into 4 row parts, each quantized separately. As one piece it ran on
+    the GPU, dequantizing to fp16 every call; split, it runs on the Neural Engine and a chunk's decode goes from
+    8.7 ms to 7.8 ms. int8 is not split, because the split fails Neural Engine compilation
+    (`Codegen Error: Failed to HandleANELayer`).
 
-## 量子化
+## Quantization
 
-線形層・埋め込み・出力層の重みを、行ごとに fp16 のスケールを 1 つ持つ int4 か int8 にします (`--bits 4` か `--bits 8`)。スケールは、行ごとに誤差がいちばん小さくなる切り詰め幅で決めます。読み込むときに fp16 へ戻します (`constexpr_blockwise_shift_scale`)。int4 の線形層は、入力の次元を 4 つに分けて別々の行列積にし、足し合わせます。こうすると、行ごとのスケールのまま、1 行 × (入力の次元 ÷ 4) 個ずつのブロックごとにスケールを持つのと同じになります。
+Linear, embedding and output weights become int4 or int8 with one fp16 scale per row (`--bits 4` or `--bits 8`). The
+scale uses the clipping range with the smallest error per row. Weights are dequantized to fp16 at load
+(`constexpr_blockwise_shift_scale`). An int4 linear layer splits the input dimension into 4 groups, multiplies them
+separately and adds the results; that keeps per-row scales while giving the effect of a scale per block of
+1 row × (input / 4).
 
-Neural Engine で正しく動かすために、次のようにしています。
-- ブロックごとのスケールは使いません。「出力 1 行 × 入力の一部」(1 × 16〜768) のブロックは、Neural Engine だと線形層 1 つでも値が合いません (GPU では合います)。出力 2 行以上のブロック (2 × 32 など) なら値は合いますが、GPU の処理が大きく増えて、1 トークンが 3 倍遅くなります。重みを [出力, グループ, 32] の 3 次元で持って戻す書き方でも値は合いますが、8 倍遅くなります。
-- 量子化した線形層は、入力を 64 で割ってから掛けて、出力に 64 を掛け戻します。Neural Engine は、int8 の行列積を、変換のたびに誤ったり誤らなかったりします。層 0 の `down` だけを int8 にしたモデルで再現し、割らないとほとんど誤り、割ると 4 回中 1 回誤りました。
-  - 同じ変換結果なら、キャッシュを消してコンパイルし直しても結果は変わりません。変換ごとに違うのは重みに付く名前 (`resource_<乱数>`) だけで、計算の形も重みの値も、ファイルの中の位置も同じでした。名前によって Neural Engine のコンパイラの結果が変わる不具合だと考えています。
-  - 変換したプログラムをテキストにして、名前を決まった値に付け替えて読み直すと、同じ名前なら毎回同じ結果になりました。名前を変えて 8 回試すと 1 回だけ正しく、名前と結果の関係に分かりやすい規則は見つかりませんでした。変換したあとに Neural Engine と GPU の出力を比べ、違えば名前を付け替えてやり直せば避けられますが、今は組み込んでいません。
-  - 全部を int8 にしたモデルは 7 回とも正しく動きましたが、誤る可能性は残ります。int4 (入力を 4 つに分けた形) は、同じ再現の形で 10 回変換し直して 10 回とも正しかったので、既定を int4 にしています。
-- 4 ビットのパレット化も試しましたが、質が大きく落ちました。
+To run correctly on the Neural Engine:
+- No blockwise scales. Blocks of "1 output row × part of the input" (1 × 16 to 768) give wrong values on the Neural
+  Engine even for a single linear layer (right on the GPU). Blocks of 2 or more output rows (2 × 32 and so on) are
+  right, but add much GPU work and make a token 3 times slower. Storing weights as [out, groups, 32] and dequantizing
+  that is also right, but 8 times slower.
+- Quantized linear layers divide the input by 64 before the product and multiply the output by 64. The Neural Engine
+  gets int8 matrix products wrong in some conversions and right in others. Reproduced with only layer 0's `down` in
+  int8: without the division it was almost always wrong, with it wrong 1 time in 4.
+  - The same converted file gives the same result, even recompiled with the cache cleared. Between conversions only
+    the weight names (`resource_<random>`) differ; the graph, the values and the offsets in the file are identical.
+    We think the Neural Engine compiler's output depends on the names.
+  - Printing the program as text, renaming the weights to fixed names and parsing it back gives the same result for
+    the same names every time. Of 8 sets of names, 1 was right, with no obvious pattern. Comparing Neural Engine and
+    GPU outputs after conversion and renaming until they match would avoid it; this is not built in.
+  - Fully int8 models were right 7 times out of 7, but the risk remains. int4 (input split in 4) was right in 10
+    conversions of the same reproduction out of 10, so int4 is the default.
+- 4-bit palettization was also tried; quality dropped a lot.
 
-## 試して見送ったもの
+## Tried and not used
 
-| 試したこと | 結果と原因 |
+| Tried | Result and cause |
 |---|---|
-| `F.scaled_dot_product_attention` | 速い (1 トークン 7 ms) が、試した形 (KV を広げる・広げない・q を並べ替える) はどれも、Neural Engine 向けの取り込みに失敗して GPU に回された |
-| ヘッドごとに分けたアテンション (Apple の ANE 向けの記事の方法) | ヘッドごとの「行列積 → softmax → 行列積」が注意としてまとめられ、Neural Engine 向けの取り込みに失敗して GPU に回される |
-| `Conv2d` 1×1 と (B, C, 1, S) の並び (同じ記事の方法) | モデルの中で重みを 4 次元に変えると、Neural Engine のコンパイラが落ちる (`ZinMirLayerSplitterBase::CreateSplitLayer` で SIGSEGV)。重みを最初から 4 次元で持つと落ちないが、速さは変わらない (1 区間の 1 トークンが 11.1 ms と 11.1 ms) |
-| 出力層を、fp16 に戻した重みを切り出して分ける | 遅くなる (21 ms)。別々に量子化して分ける形は速くなったので、int4 で使っている |
-| 埋め込みを、量子化したまま行を取り出してから戻す | Neural Engine の実行が失敗する。今の形でも埋め込みにかかる時間は fp16 と変わらない |
-| 文脈を 512 トークンにする | 1 区間の 1 トークンが 11 ms から 9 ms になるが、長い会話を訳せなくなるので見送り |
+| `F.scaled_dot_product_attention` | Fast (7 ms per token), but every shape tried (with or without broadcasting KV, folded q) failed the Neural Engine import and ran on the GPU |
+| Attention split per head (Apple's Neural Engine article) | Each head's "matmul → softmax → matmul" is fused as attention, fails the Neural Engine import and runs on the GPU |
+| 1×1 `Conv2d` and the (B, C, 1, S) layout (same article) | Reshaping weights to 4D inside the model crashes the Neural Engine compiler (SIGSEGV in `ZinMirLayerSplitterBase::CreateSplitLayer`). Storing them as 4D avoids the crash, but the speed is the same (11.1 ms and 11.1 ms per chunk per token) |
+| Splitting the output layer by slicing the dequantized fp16 weight | Slower (21 ms). Quantizing each part separately was faster, and int4 uses that |
+| Embedding lookup on the quantized rows, then dequantizing | Fails at Neural Engine execution. The current embedding takes the same time as fp16 anyway |
+| A 512-token context | 11 ms to 9 ms per chunk per token, but long conversations no longer fit |
 
-## 速さと訳の質
+## Speed and quality
 
-開発に使った Mac (M5、macOS 27.2) で、Neural Engine を優先して測った結果です。時間は英訳 10 文の平均と、131 トークンの長文 1 本です。
+Measured on the development Mac (M5, macOS 27.2), preferring the Neural Engine: the average of 10 English
+translations and one 131-token long text.
 
-| 形式 | サイズ | 1 文 | 長文 | 訳 (英訳と韓国語訳 10 文ずつ、長文 1 本) |
+| Format | Size | Sentence | Long text | Output (10 English and 10 Korean sentences, 1 long text) |
 |---|---|---|---|---|
-| fp16 | 1.7 GB | 約 260 ms | 約 3.3 s | 基準。長文は PyTorch (fp32) と完全に一致 |
-| int8 | 851 MB | 約 200 ms | 約 2.6 s | 英訳 10 文は fp16 と同じ。韓国語訳 3 文と長文は言い回しが少し違う。誤訳はない |
-| int4 (既定、Releases のもの) | 430 MB | 約 160 ms | 約 1.9 s | 英訳 5 文・韓国語訳 9 文と長文は言い回しが違う。誤訳はない |
+| fp16 | 1.7 GB | about 260 ms | about 3.3 s | Reference; the long text matches PyTorch (fp32) exactly |
+| int8 | 851 MB | about 200 ms | about 2.6 s | English same as fp16; 3 Korean sentences and the long text differ slightly in wording; no mistranslations |
+| int4 (default, in Releases) | 430 MB | about 160 ms | about 1.9 s | 5 English, 9 Korean and the long text differ in wording; no mistranslations |
 
-時間は 3 回測った中央値です。同じモデルを GPU で動かすと、int8 は 1 文 150〜180 ms・長文 1.8〜2.0 s、int4 は 150〜190 ms・2.1〜2.4 s でした (GPU は測るたびのばらつきが大きい)。区間に分けず、32 個ずつのブロックごとにスケールを持つ int4 を GPU で動かしていた前の版は、1 文あたり約 90 ms でした。Neural Engine のほうが遅いですが、ゲームなどの描画に使う GPU を空けておけます。
+Medians of 3 runs. On the GPU, int8 took 150–180 ms per sentence and 1.8–2.0 s for the long text; int4 150–190 ms and
+2.1–2.4 s (GPU timings vary a lot between runs). An earlier version, unchunked int4 with a scale per 32-element block on
+the GPU, took about 90 ms per sentence. The Neural Engine is slower, but leaves the GPU free for games and other
+drawing.
 
-## 調べ方
+## Investigating
 
-- どの演算をどこで動かすかは Core AI が決めます。Neural Engine に載ったかどうかは、Instruments の Core AI テンプレートの `ane-hw-intervals` で確かめられます。開発中は、環境変数 `MPSGRAPH_PRINT_ANE_PLACEMENT_ANALYSIS=1` を付けて動かすと、GPU に回された演算の一覧が出ます (MPSGraph のデバッグ用の設定です。アプリには使わないでください)。
+- Core AI decides where each operation runs. Instruments' Core AI template (`ane-hw-intervals`) shows whether the
+  Neural Engine ran. During development, the environment variable `MPSGRAPH_PRINT_ANE_PLACEMENT_ANALYSIS=1` prints
+  the operations sent to the GPU (an MPSGraph debug setting; do not use it in apps).
 
-変換に使った版: torch 2.13.0、coreai-torch 0.4.4、transformers 4.57.1 (`requirements.txt`)。
+Converted with torch 2.13.0, coreai-torch 0.4.4, transformers 4.57.1 (`requirements.txt`).
