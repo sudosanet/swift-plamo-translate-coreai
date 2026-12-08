@@ -2,11 +2,15 @@
 import PackageDescription
 
 let package = Package(
-    name: "PlamoCoreAI",
-    platforms: [.macOS(.v27)],
-    products: [.library(name: "PlamoCoreAI", targets: ["PlamoCoreAI"])],
+    name: "swift-plamo-translate-coreai",
+    platforms: [.macOS("27.0")],
+    products: [
+        .library(name: "PlamoTranslate", targets: ["PlamoTranslate"]),
+        .executable(name: "plamo-translate", targets: ["plamo-translate"]),
+    ],
     targets: [
-        .target(name: "PlamoCoreAI"),
-        .testTarget(name: "PlamoCoreAITests", dependencies: ["PlamoCoreAI"]),
+        .target(name: "PlamoTranslate"),
+        .executableTarget(name: "plamo-translate", dependencies: ["PlamoTranslate"]),
+        .testTarget(name: "PlamoTranslateTests", dependencies: ["PlamoTranslate"], resources: [.copy("Fixtures")]),
     ]
 )

@@ -1,0 +1,23 @@
+swift-plamo-translate-coreai
+
+Built with PLaMo.
+
+This is an unofficial port of PLaMo 3 Translate 0.8B (Preferred Networks, Inc.) to Apple Core AI. It is not affiliated
+with or endorsed by Preferred Networks, Inc.
+
+Everything in this repository, the Swift code, the conversion scripts and the test fixtures, and the converted models
+in GitHub Releases, is distributed under the PLaMo Community License (LICENSE in Japanese, LICENSE.en in English),
+because it is derived from the PLaMo model, its model code and its tokenizer:
+
+- Sources/PlamoTranslate/PlamoTokenizer.swift ports tokenization_plamo.py.
+- Tools/convert/static_plamo.py and export.py reimplement modeling_plamo.py for Core AI.
+- Tests/PlamoTranslateTests/Fixtures/tokenizer.jsonl is the original tokenizer vocabulary; golden.json is output of
+  the original tokenizer.
+
+PLaMo 3 Translate 0.8B: https://huggingface.co/pfnet/plamo-3-translate-0.8b
+PLaMo Community License: https://plamo.preferredai.jp/info/plamo-community-license-ja (revision of 2026-11-17)
+
+Commercial use requires prior registration with Preferred Networks (https://forms.gle/mTL8tBLrMYXKNZD56) and is
+limited to users whose revenue is 1 billion yen or less. Each user who uses it commercially must register.
+
+The converter (Tools/convert) uses coreai-torch (BSD 3-Clause, Apple Inc.) and transformers (Apache License 2.0).

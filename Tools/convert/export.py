@@ -1,6 +1,8 @@
 """PLaMo 3 Translate を Core AI のモデル (.aimodel) に変換する。
 
-使い方: python convert.py <HF のモデルのフォルダ> [--bits 4|8|16] [--out 出力先]
+使い方: python export.py [--plamo <HF のモデルのフォルダ>] [--bits 4|8|16] [--out ../../models]
+--plamo を省くと Hugging Face から pfnet/plamo-3-translate-0.8b を落とす。
+<out> に .aimodel・tokenizer.jsonl・README.md (モデルカード)・LICENSE (PLaMo Community License) を書く。
 
 モデルは 8 層ずつの区間に分ける (1 つの区間が大きすぎると Neural Engine に載らない)。
 区間ごとに prefill_<n> (64 トークン) と decode_<n> (1 トークン) の関数を持つ。
@@ -8,7 +10,7 @@
 重みは既定で int4 (入力を 4 つに分け、それぞれ行ごとに fp16 のスケール) にする。--bits 8 なら int8 (行ごとのスケール)。
 埋め込みと出力層も同じ。--bits 16 なら量子化しない (fp16)。
 """
-import argparse, time
+import argparse, shutil, time
 from pathlib import Path
 import torch, torch.nn as nn, torch.nn.functional as F
 import coreai_torch._compression.custom_layers  # noqa: F401  torch.ops.coreai.* を登録する
@@ -167,15 +169,43 @@ class Chunk(nn.Module):
         return b.lm_head(x)[:, 0]
 
 
+REPO = Path(__file__).resolve().parents[2]
+MODEL_CARD = """# {name}
+
+Built with PLaMo.
+
+An unofficial Core AI conversion of [PLaMo 3 Translate 0.8B](https://huggingface.co/pfnet/plamo-3-translate-0.8b)
+(Preferred Networks, Inc.) for the [swift-plamo-translate-coreai](https://github.com/sudosanet/swift-plamo-translate-coreai)
+Swift package. Not affiliated with or endorsed by Preferred Networks.
+
+| File | Contents |
+|---|---|
+| {name}.aimodel | {weights} weights, 16 layers in 2 chunks (prefill 64 tokens, decode 1 token), 1024-token context |
+| tokenizer.jsonl | the original tokenizer vocabulary |
+| LICENSE, LICENSE.en | PLaMo Community License (Japanese, English) |
+
+This model is distributed under the PLaMo Community License. Using it, including commercially, and passing it on are
+subject to that license: commercial use needs prior registration with Preferred Networks
+(https://forms.gle/mTL8tBLrMYXKNZD56) and is limited to organizations whose revenue is 1 billion yen or less; anyone
+passing the model on must give the license to the recipient, show "Built with PLaMo", and keep "PLaMo" in the name of
+any model made from it.
+"""
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("model_dir")
+    ap.add_argument("--plamo", help="Hugging Face のモデルのフォルダ (省くと落とす)")
     ap.add_argument("--bits", type=int, default=4, choices=[4, 8, 16])
-    ap.add_argument("--out")
+    ap.add_argument("--out", default=str(REPO / "models"))
     a = ap.parse_args()
-    out = Path(a.out or f"PLaMo-3-Translate-0.8B-CoreAI-{'fp16' if a.bits == 16 else f'int{a.bits}'}.aimodel")
+    if a.plamo is None:
+        from huggingface_hub import snapshot_download
+        a.plamo = snapshot_download("pfnet/plamo-3-translate-0.8b")
+    name = f"PLaMo-3-Translate-0.8B-CoreAI-{'fp16' if a.bits == 16 else f'int{a.bits}'}"
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
 
-    m = StaticPlamo(a.model_dir, torch.float16).eval()
+    m = StaticPlamo(a.plamo, torch.float16).eval()
     if a.bits != 16:
         for layer in m.layers:
             for n in ["qkv", "o", "gu", "down"]:
@@ -183,7 +213,7 @@ def main():
         m.embed = QEmbedding(m.embed, a.bits)
         m.lm_head = SplitLinear(m.lm_head, LM_HEAD_PARTS, a.bits) if a.bits == 4 else QLinear(m.lm_head, a.bits)
 
-    conv = TorchConverter()
+    conv = TorchConverter(mode=TorchConverter.Mode.RELEASE)  # ソースの場所 (スタックトレース) を埋め込まない
     f16 = torch.float16
     for c, first in enumerate(range(0, m.L, LAYERS_PER_CHUNK)):
         chunk = Chunk(m, first, min(first + LAYERS_PER_CHUNK, m.L)).eval()
@@ -203,7 +233,12 @@ def main():
                                       input_names=names, output_names=["logits" if chunk.is_last else "hidden"],
                                       entrypoint_name=f"{kind}_{c}")
             print(f"{kind}_{c}", "exported", round(time.time() - t, 1), "s", flush=True)
-    conv.to_coreai().save_asset(out)
+    conv.to_coreai().save_asset(out / f"{name}.aimodel")
+    shutil.copy(Path(a.plamo) / "tokenizer.jsonl", out)
+    shutil.copy(REPO / "LICENSE", out)
+    shutil.copy(REPO / "LICENSE.en", out)
+    weights = {4: "int4", 8: "int8", 16: "fp16"}[a.bits]
+    (out / "README.md").write_text(MODEL_CARD.format(name=name, weights=weights))
     print("saved", out)
 
 

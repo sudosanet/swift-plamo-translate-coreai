@@ -40,16 +40,24 @@ public actor PlamoTranslator {
     let stops: Set<Int32>
     let rope: Rope
 
+    /// - Parameter modelDirectory: the unzipped model release (one `.aimodel` and `tokenizer.jsonl`).
+    public init(modelDirectory: URL) async throws {
+        let models = try FileManager.default.contentsOfDirectory(at: modelDirectory, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "aimodel" }
+        guard models.count == 1 else { throw PlamoError.invalidModel("expected one .aimodel in \(modelDirectory.path), found \(models.count)") }
+        try await self.init(model: models[0], vocabulary: modelDirectory.appending(path: "tokenizer.jsonl"))
+    }
+
     public init(model: URL, vocabulary: URL) async throws {
         tokenizer = try PlamoTokenizer(vocabulary: vocabulary)
         let ai = try await AIModel(contentsOf: model, options: SpecializationOptions(preferredComputeUnitKind: .neuralEngine))
         var chunks: [Chunk] = []
         while let p = try ai.loadFunction(named: "prefill_\(chunks.count)"),
               let d = try ai.loadFunction(named: "decode_\(chunks.count)") {
-            guard case .ndArray(let k)? = p.descriptor.stateDescriptor(of: "k") else { throw CocoaError(.fileReadCorruptFile) }
+            guard case .ndArray(let k)? = p.descriptor.stateDescriptor(of: "k") else { throw PlamoError.invalidModel("no k state in prefill_\(chunks.count)") }
             chunks.append(Chunk(prefill: p, decode: d, cacheShape: k.shape))
         }
-        guard let shape = chunks.first?.cacheShape else { throw CocoaError(.fileReadCorruptFile) }
+        guard let shape = chunks.first?.cacheShape else { throw PlamoError.invalidModel("no prefill_0 / decode_0 functions") }
         self.chunks = chunks
         contextLength = shape[3]
         rope = Rope(length: shape[3], dim: shape[4])
@@ -75,7 +83,7 @@ public actor PlamoTranslator {
             history.removeFirst()
             ids = tokenizer.encode(Self.prompt(text, from: source, to: target, context: context, history: history))
         }
-        guard ids.count + maxTokens <= contextLength else { throw CocoaError(.fileReadTooLarge) }
+        guard ids.count + maxTokens <= contextLength else { throw PlamoError.tooLong(tokens: ids.count + maxTokens, limit: contextLength) }
 
         let caches = chunks.map { Cache(shape: $0.cacheShape) }
         var logits: NDArray?

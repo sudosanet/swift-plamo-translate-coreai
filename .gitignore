@@ -4,5 +4,6 @@
 __pycache__/
 *.aimodel
 *.safetensors
-*.gguf
-golden.json
+/models/
+/plamo08/
+*.zip

@@ -1,12 +1,14 @@
 """Swift のトークナイザーのテストに使う golden.json を、元の (Python の) トークナイザーで作る。
 
-使い方: python golden.py <HF のモデルのフォルダ> [文を 1 行ずつ書いたファイル...]
-<モデルのフォルダ>/golden.json に書く。
+使い方: python fixtures.py <HF のモデルのフォルダ> [文を 1 行ずつ書いたファイル...]
+Tests/PlamoTranslateTests/Fixtures に golden.json と tokenizer.jsonl を書く。
 """
-import json, random, sys
+import json, random, shutil, sys
+from pathlib import Path
 from transformers import AutoTokenizer
 
 model_dir, files = sys.argv[1], sys.argv[2:]
+FIXTURES = Path(__file__).resolve().parents[2] / "Tests/PlamoTranslateTests/Fixtures"
 tok = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
 texts = [
     "ちょっと待つっす！先輩、それ俺のプリンっすよ！", "おっと、ここから先は通さねえぜ。",
@@ -24,5 +26,6 @@ for _ in range(1500):
     s = "".join(random.choice(pool) for _ in range(random.randint(0, 40)))
     texts.append(s * random.randint(2, 5) if random.random() < 0.2 else s)
 json.dump({"encode": [{"text": t, "ids": tok(t)["input_ids"]} for t in texts]},
-          open(f"{model_dir}/golden.json", "w"), ensure_ascii=False)
+          open(FIXTURES / "golden.json", "w"), ensure_ascii=False)
+shutil.copy(Path(model_dir) / "tokenizer.jsonl", FIXTURES)
 print(len(texts), "cases")

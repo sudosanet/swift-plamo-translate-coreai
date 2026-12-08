@@ -40,7 +40,7 @@ public struct PlamoTokenizer: Sendable {
         for line in data.split(separator: UInt8(ascii: "\n")) where !line.isEmpty {
             guard let row = try JSONSerialization.jsonObject(with: line) as? [Any],
                   let text = row.first as? String, let score = (row[1] as? NSNumber)?.doubleValue else {
-                throw CocoaError(.fileReadCorruptFile)
+                throw PlamoError.invalidModel("bad line in \(url.lastPathComponent)")
             }
             tokens.append(text)
             if row.count > 2, row[2] as? String == "BYTE", let b = UInt8(text.dropFirst(3).prefix(2), radix: 16) {
